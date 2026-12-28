@@ -1,0 +1,79 @@
+
+name: WHOISDS Schedule Watchdog
+
+on:
+  schedule:
+    - cron: '15 18 * * *'  # 4:17 AM AEST
+  workflow_dispatch:
+
+permissions:
+  actions: write
+  contents: read
+
+concurrency:
+  group: whoisds-watchdog
+  cancel-in-progress: false
+
+jobs:
+  check-and-trigger:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Check WHOISDS workflow
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          WORKFLOW: whois-data-collector.yml
+          BRANCH: main
+          TZ: Australia/Brisbane
+        run: |
+          set -euo pipefail
+
+          TODAY=$(date +%Y-%m-%d)
+          SINCE=$(date -u -d "${TODAY}T00:00:00+10:00" \
+            +%Y-%m-%dT%H:%M:%SZ)
+
+          echo "Checking WHOISDS runs since $SINCE"
+
+          RUNS=$(gh api --method GET \
+            "repos/$GH_REPO/actions/workflows/$WORKFLOW/runs" \
+            -f branch="$BRANCH" \
+            -f created=">=$SINCE" \
+            -f per_page=100 \
+            --paginate \
+            --slurp)
+
+          COUNT=$(echo "$RUNS" | jq \
+            '[.[].workflow_runs[]] | length')
+
+          if [ "$COUNT" -gt 0 ]; then
+            echo "WHOISDS workflow has already been triggered today."
+
+            echo "$RUNS" | jq -r \
+              '.[].workflow_runs[] |
+              "\(.created_at) | \(.status) | \(.conclusion // "pending")"'
+
+            {
+              echo "## Watchdog result"
+              echo ""
+              echo "WHOISDS workflow already triggered today."
+              echo "No additional run required."
+            } >> "$GITHUB_STEP_SUMMARY"
+
+          else
+            echo "::warning title=Missed scheduled run::WHOISDS workflow has not run today."
+
+            gh workflow run "$WORKFLOW" \
+              --repo "$GH_REPO" \
+              --ref "$BRANCH"
+
+            {
+              echo "## Watchdog result"
+              echo ""
+              echo "Scheduled WHOISDS run was not detected."
+              echo "Replacement workflow run requested successfully."
+            } >> "$GITHUB_STEP_SUMMARY"
+
+          fi
