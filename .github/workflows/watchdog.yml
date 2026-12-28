@@ -3,7 +3,7 @@ name: WHOISDS Schedule Watchdog
 
 on:
   schedule:
-    - cron: '15 18 * * *'  # 4:17 AM AEST
+    - cron: '15 18 * * *'  # 4:15 AM AEST
   workflow_dispatch:
 
 permissions:
