@@ -26,7 +26,7 @@ jobs:
 
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
         with:
           persist-credentials: true
           fetch-depth: 0
@@ -168,6 +168,11 @@ jobs:
                               f"{response.stderr.strip()}"
                           )
 
+                      # Reject empty responses.
+                      if not archive.exists() or archive.stat().st_size == 0:
+                          raise ValueError("Empty response from WHOISDS")
+
+                      # Reject invalid ZIP archives.
                       if not zipfile.is_zipfile(archive):
                           raise ValueError("Invalid ZIP archive")
 
@@ -202,6 +207,7 @@ jobs:
                               content.splitlines()
                           )
 
+                      # Reject unusually small daily files.
                       if len(domains) < minimum:
                           raise ValueError(
                               f"Only {len(domains):,} valid domains; "
@@ -230,7 +236,6 @@ jobs:
                   zipfile.BadZipFile,
                   ValueError,
                   RuntimeError,
-                  OSError,
                   NotImplementedError
               ) as error:
 
@@ -243,7 +248,11 @@ jobs:
                       f"Size: {response_size} bytes"
                   )
 
-                  message = message.replace("\r", " ").replace("\n", " ")
+                  message = message.replace(
+                      "\r", " "
+                  ).replace(
+                      "\n", " "
+                  )
 
                   diagnostics.append(message)
 
@@ -295,7 +304,10 @@ jobs:
           set -euo pipefail
 
           # Force inclusion if whois_data is ignored.
-          git add -A -f -- whois_data/
+          if [ -n "$(find whois_data -maxdepth 1 -type f -name '*.txt' -print -quit)" ] || \
+             [ -n "$(git ls-files -- whois_data/)" ]; then
+            git add -A -f -- whois_data/
+          fi
 
           if git diff --cached --quiet; then
             echo "No daily data changes to commit"
@@ -415,7 +427,7 @@ jobs:
                   available.append(date_str)
                   domains.update(daily)
 
-              # Preserve the existing rounded-down
+              # Preserve existing rounded-down
               # coverage requirements.
               required = max(
                   1,
@@ -634,7 +646,8 @@ jobs:
                       f"- NRD-{days}: Preserve existing feed\n"
                   )
 
-          # Do not fail here. Healthy feeds must be published first.
+          # Validation failures are soft failures.
+          # Healthy feeds will still be published.
 
           PY
 
@@ -679,16 +692,17 @@ jobs:
             echo ""
 
             for RANGE in $PASSED_RANGES; do
-              echo "- NRD-${RANGE}: Published successfully"
+              echo "- NRD-${RANGE}: Published or already up to date"
             done
 
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Report rejected feeds
+      - name: Report rejected feeds (soft failure)
         if: steps.validate.outputs.failed_count != '0'
         shell: bash
         env:
           FAILED_RANGES: ${{ steps.validate.outputs.failed_ranges }}
+          PASSED_RANGES: ${{ steps.validate.outputs.passed_ranges }}
         run: |
           set -euo pipefail
 
@@ -698,21 +712,35 @@ jobs:
             echo ""
 
             for RANGE in $FAILED_RANGES; do
-              echo "- NRD-${RANGE}: Validation failed; previous feed preserved"
+              echo "- NRD-${RANGE}: Validation failed; existing feed left unchanged"
             done
 
             echo ""
-            echo "Healthy feeds have been processed."
+
+            if [ -n "$PASSED_RANGES" ]; then
+              echo "Healthy feeds have been processed."
+            else
+              echo "No feeds passed validation."
+            fi
+
             echo "Rejected feeds have not been overwritten."
+            echo ""
+            echo "## Final result"
+            echo ""
+            echo "Workflow completed successfully with validation warnings."
+            echo "Missing daily data will be retried during the next scheduled run."
 
           } >> "$GITHUB_STEP_SUMMARY"
 
           for RANGE in $FAILED_RANGES; do
-            echo "::error title=Feed publication blocked::NRD-${RANGE} failed validation. Previous feed preserved."
+            echo "::warning title=Feed publication deferred::NRD-${RANGE} failed validation. Existing feed left unchanged."
           done
 
-          # Fail only after healthy feeds have been published.
-          exit 1
+          echo "Soft failure: validation warnings recorded."
+          echo "Workflow will complete successfully."
+
+          # Prevent automatic failure-triggered reruns.
+          exit 0
 
       - name: Report successful completion
         if: steps.validate.outputs.failed_count == '0'
