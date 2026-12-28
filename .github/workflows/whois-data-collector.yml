@@ -3,7 +3,7 @@ name: Fetch and Commit WHOISDS NRD Data
 
 on:
   schedule:
-    - cron: '0 17 * * *'  # 3:00 AM AEST
+    - cron: '17 10 * * *'  # 3:10 AM AEST
   workflow_dispatch:
 
 permissions:
