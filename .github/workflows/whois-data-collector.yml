@@ -1,133 +1,565 @@
+
 name: Fetch and Commit WHOISDS NRD Data
 
 on:
   schedule:
-    - cron: '0 17 * * *'  # 5:00 PM UTC = 4:00 AM AEST
+    - cron: '0 17 * * *'  # 3:00 AM AEST
   workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: whoisds-nrd-update
+  cancel-in-progress: false
+
+env:
+  RETENTION_DAYS: '60'
+  MIN_DAILY_DOMAINS: '1000'
+  MIN_COVERAGE_PERCENT: '90'
+  MIN_PREVIOUS_COUNT_PERCENT: '80'
 
 jobs:
   fetch-and-commit:
     runs-on: ubuntu-latest
+    timeout-minutes: 60
+
     steps:
       - name: Checkout repo
-        uses: actions/checkout@v3
+        uses: actions/checkout@v4
         with:
           persist-credentials: true
           fetch-depth: 0
 
-      - name: Install dependencies
-        run: sudo apt-get update && sudo apt-get install -y unzip curl
+      - name: Configure Git
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
 
-      - name: Download WHOISDS data (once for 60 days)
+      - name: Download and validate daily WHOISDS data
+        shell: bash
         run: |
           set -euo pipefail
-          mkdir -p whois_data
-          TODAY=$(date -u +%Y-%m-%d)
 
-          for i in $(seq 0 59); do
-            DATE=$(date -u -d "$TODAY - $i days" +%Y-%m-%d)
-            ZIP_NAME="$DATE.zip"
-            ENCODED=$(echo -n "$ZIP_NAME" | base64)
-            URL="https://www.whoisds.com/whois-database/newly-registered-domains/${ENCODED}/nrd"
+          python3 <<'PY'
+          import base64
+          import datetime
+          import os
+          import pathlib
+          import re
+          import subprocess
+          import tempfile
+          import zipfile
 
-            echo "Downloading $URL"
-            curl -s -fL "$URL" -o "whois_data/$ZIP_NAME" || {
-              echo "⚠️ Failed to download $ZIP_NAME"
-              continue
-            }
+          retention = int(os.environ["RETENTION_DAYS"])
+          minimum = int(os.environ["MIN_DAILY_DOMAINS"])
 
-            if file "whois_data/$ZIP_NAME" | grep -q "Zip archive data"; then
-              unzip -o "whois_data/$ZIP_NAME" -d whois_data/
-              EXTRACTED=$(unzip -Z1 "whois_data/$ZIP_NAME" | grep -E '\.txt$' || true)
-              if [ -n "$EXTRACTED" ]; then
-                mv "whois_data/$EXTRACTED" "whois_data/$DATE.txt"
-              fi
-            else
-              echo "⚠️ Invalid zip file: $ZIP_NAME (skipping)"
-              rm -f "whois_data/$ZIP_NAME"
-            fi
-          done
+          today = datetime.datetime.now(
+              datetime.timezone.utc
+          ).date()
 
-      - name: Generate combined NRD files (txt + AdGuard)
+          data_dir = pathlib.Path("whois_data")
+          data_dir.mkdir(exist_ok=True)
+
+          domain_pattern = re.compile(
+              r"(?=.{1,253}$)"
+              r"(?:[a-z0-9](?:[a-z0-9-]{0,61}"
+              r"[a-z0-9])?\.)+"
+              r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?",
+              re.ASCII
+          )
+
+          def normalise(lines):
+              domains = set()
+
+              for line in lines:
+                  domain = line.strip().lower().rstrip(".")
+
+                  if domain_pattern.fullmatch(domain):
+                      domains.add(domain)
+
+              return domains
+
+          downloaded = 0
+          retained = 0
+          missing = []
+
+          for offset in range(retention):
+              date = today - datetime.timedelta(days=offset)
+              date_str = date.isoformat()
+              destination = data_dir / f"{date_str}.txt"
+
+              # Reuse previously validated daily data.
+              if destination.exists():
+                  try:
+                      domains = normalise(
+                          destination.read_text(
+                              encoding="utf-8"
+                          ).splitlines()
+                      )
+
+                      if len(domains) >= minimum:
+                          print(
+                              f"Retained {date_str}: "
+                              f"{len(domains):,} domains"
+                          )
+                          retained += 1
+                          continue
+
+                  except (OSError, UnicodeError):
+                      pass
+
+              zip_name = f"{date_str}.zip"
+
+              encoded = base64.b64encode(
+                  zip_name.encode()
+              ).decode()
+
+              url = (
+                  "https://www.whoisds.com/"
+                  "whois-database/newly-registered-domains/"
+                  f"{encoded}/nrd"
+              )
+
+              try:
+                  with tempfile.TemporaryDirectory() as temp:
+                      archive = pathlib.Path(temp) / zip_name
+
+                      subprocess.run(
+                          [
+                              "curl",
+                              "--fail",
+                              "--silent",
+                              "--show-error",
+                              "--location",
+                              "--retry", "3",
+                              "--retry-delay", "5",
+                              "--connect-timeout", "15",
+                              "--max-time", "120",
+                              "--retry-max-time", "180",
+                              "--output", str(archive),
+                              url
+                          ],
+                          check=True
+                      )
+
+                      if not zipfile.is_zipfile(archive):
+                          raise ValueError("Invalid ZIP archive")
+
+                      with zipfile.ZipFile(archive) as z:
+                          if z.testzip() is not None:
+                              raise ValueError("Corrupt ZIP archive")
+
+                          members = [
+                              member for member in z.infolist()
+                              if not member.is_dir()
+                              and member.filename.lower().endswith(".txt")
+                          ]
+
+                          if len(members) != 1:
+                              raise ValueError(
+                                  "Expected exactly one TXT file"
+                              )
+
+                          if members[0].file_size > 100_000_000:
+                              raise ValueError(
+                                  "Unexpected archive size"
+                              )
+
+                          content = z.read(members[0]).decode(
+                              "utf-8-sig"
+                          )
+
+                          domains = normalise(
+                              content.splitlines()
+                          )
+
+                      if len(domains) < minimum:
+                          raise ValueError(
+                              f"Only {len(domains):,} valid domains; "
+                              f"minimum is {minimum:,}"
+                          )
+
+                      # Write atomically after validation.
+                      temporary = destination.with_suffix(".tmp")
+
+                      temporary.write_text(
+                          "\n".join(sorted(domains)) + "\n",
+                          encoding="utf-8"
+                      )
+
+                      temporary.replace(destination)
+
+                      downloaded += 1
+
+                      print(
+                          f"Validated {date_str}: "
+                          f"{len(domains):,} domains"
+                      )
+
+              except (
+                  subprocess.CalledProcessError,
+                  zipfile.BadZipFile,
+                  ValueError,
+                  RuntimeError,
+                  OSError
+              ) as error:
+                  missing.append(date_str)
+
+                  print(
+                      f"::warning title=WHOISDS download failed::"
+                      f"{date_str}: {error}"
+                  )
+
+          # Remove daily files outside the retention window.
+          cutoff = today - datetime.timedelta(
+              days=retention - 1
+          )
+
+          for path in data_dir.glob("*.txt"):
+              try:
+                  file_date = datetime.date.fromisoformat(
+                      path.stem
+                  )
+              except ValueError:
+                  continue
+
+              if file_date < cutoff:
+                  path.unlink()
+                  print(f"Removed expired file: {path.name}")
+
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as summary:
+              summary.write("## WHOISDS daily data\n\n")
+              summary.write(f"- Newly downloaded: {downloaded}\n")
+              summary.write(f"- Previously retained: {retained}\n")
+              summary.write(f"- Unavailable dates: {len(missing)}\n\n")
+
+              if missing:
+                  summary.write("### Missing dates\n\n")
+
+                  for date in missing:
+                      summary.write(f"- {date}\n")
+
+          PY
+
+      - name: Commit validated daily data
+        shell: bash
         run: |
           set -euo pipefail
-          export LC_ALL=C
 
-          TODAY=$(date -u +%Y-%m-%d)
-          UPDATED_DATE=$(date -u +"%d %b %Y")
+          # Force inclusion if whois_data is in .gitignore.
+          git add -A -f -- whois_data/
+
+          if git diff --cached --quiet; then
+            echo "No daily data changes to commit"
+          else
+            git commit -m "Retain validated WHOISDS daily data [auto]"
+            git push
+          fi
+
+      - name: Generate and validate candidate feeds
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 <<'PY'
+          import datetime
+          import math
+          import os
+          import pathlib
+          import re
+          import sys
+
+          minimum_daily = int(
+              os.environ["MIN_DAILY_DOMAINS"]
+          )
+
+          minimum_coverage = int(
+              os.environ["MIN_COVERAGE_PERCENT"]
+          )
+
+          minimum_previous = int(
+              os.environ["MIN_PREVIOUS_COUNT_PERCENT"]
+          )
+
+          today = datetime.datetime.now(
+              datetime.timezone.utc
+          ).date()
+
+          updated = today.strftime("%d %b %Y")
+
+          data_dir = pathlib.Path("whois_data")
+
+          candidate_dir = pathlib.Path(
+              os.environ["RUNNER_TEMP"]
+          ) / "nrd-candidates"
+
+          candidate_dir.mkdir(exist_ok=True)
+
+          (candidate_dir / "adguard").mkdir(
+              exist_ok=True
+          )
+
+          ranges = [7, 14, 21, 30, 60]
+          failures = []
+          results = []
+
+          domain_pattern = re.compile(
+              r"(?=.{1,253}$)"
+              r"(?:[a-z0-9](?:[a-z0-9-]{0,61}"
+              r"[a-z0-9])?\.)+"
+              r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?",
+              re.ASCII
+          )
+
+          def previous_count(path):
+              if not path.exists():
+                  return 0
+
+              with path.open(encoding="utf-8") as source:
+                  return sum(
+                      1 for line in source
+                      if line.strip()
+                      and not line.lstrip().startswith(
+                          ("#", "!", ";")
+                      )
+                  )
+
+          for days in ranges:
+              domains = set()
+              available = []
+              missing = []
+              errors = []
+
+              for offset in range(days):
+                  date = today - datetime.timedelta(
+                      days=offset
+                  )
+
+                  date_str = date.isoformat()
+                  path = data_dir / f"{date_str}.txt"
+
+                  if not path.exists():
+                      missing.append(date_str)
+                      continue
+
+                  daily = {
+                      line.strip().lower().rstrip(".")
+                      for line in path.read_text(
+                          encoding="utf-8"
+                      ).splitlines()
+                      if domain_pattern.fullmatch(
+                          line.strip().lower().rstrip(".")
+                      )
+                  }
+
+                  if len(daily) < minimum_daily:
+                      missing.append(date_str)
+                      continue
+
+                  available.append(date_str)
+                  domains.update(daily)
+
+              # Round down to allow one missing day
+              # in the seven-day feed.
+              required = max(
+                  1,
+                  math.floor(days * minimum_coverage / 100)
+              )
+
+              coverage = len(available) / days * 100
+              count = len(domains)
+
+              txt_name = f"nrd-{days}.txt"
+              adguard_name = f"adguard/nrd-{days}.adguard"
+
+              previous = max(
+                  previous_count(pathlib.Path(txt_name)),
+                  previous_count(pathlib.Path(adguard_name))
+              )
+
+              if len(available) < required:
+                  errors.append(
+                      f"Insufficient coverage: "
+                      f"{len(available)}/{days} days; "
+                      f"requires {required}"
+                  )
+
+              if count == 0:
+                  errors.append("Generated feed is empty")
+
+              if (
+                  previous > 0
+                  and count * 100 < previous * minimum_previous
+              ):
+                  reduction = (
+                      (previous - count) / previous * 100
+                  )
+
+                  errors.append(
+                      f"Domain count dropped by {reduction:.1f}% "
+                      f"({previous:,} to {count:,})"
+                  )
+
+              status = "FAIL" if errors else "PASS"
+
+              results.append({
+                  "range": days,
+                  "available": len(available),
+                  "coverage": coverage,
+                  "previous": previous,
+                  "count": count,
+                  "status": status,
+                  "missing": missing,
+                  "errors": errors
+              })
+
+              if errors:
+                  for error in errors:
+                      message = f"NRD-{days}: {error}"
+                      failures.append(message)
+
+                      print(
+                          f"::error title=Feed validation failed::"
+                          f"{message}"
+                      )
+
+                  continue
+
+              ordered = sorted(domains)
+
+              txt_header = [
+                  f"# Title: NRD-{days}days",
+                  f"# Description: Newly registered domains over the past {days} days",
+                  "# @ GitHub : https://github.com/chrisjbawden/newly-registered-domains-tracker",
+                  "# Maintainer: Chris Bawden (chrisjbawden)",
+                  f"# Updated: {updated}",
+                  f"# Domain Count: {count}",
+                  f"# Data Coverage: {len(available)}/{days} days",
+                  f"# Coverage Percentage: {coverage:.1f}%",
+                  f"# Missing Dates: {', '.join(missing) or 'None'}",
+                  "#===============================================================",
+                  ""
+              ]
+
+              adguard_header = [
+                  f"! Title: NRD-{days}days (AdGuard)",
+                  f"! Description: Adblock rules to block newly registered domains and all subdomains over the past {days} days",
+                  f"! Updated: {updated}",
+                  f"! Domain Count: {count}",
+                  f"! Data Coverage: {len(available)}/{days} days",
+                  f"! Coverage Percentage: {coverage:.1f}%",
+                  f"! Missing Dates: {', '.join(missing) or 'None'}",
+                  ""
+              ]
+
+              (candidate_dir / txt_name).write_text(
+                  "\n".join(txt_header)
+                  + "\n"
+                  + "\n".join(ordered)
+                  + "\n",
+                  encoding="utf-8"
+              )
+
+              (candidate_dir / adguard_name).write_text(
+                  "\n".join(adguard_header)
+                  + "\n"
+                  + "\n".join(
+                      f"||{domain}^" for domain in ordered
+                  )
+                  + "\n",
+                  encoding="utf-8"
+              )
+
+          # Report coverage and validation results.
+          with open(
+              os.environ["GITHUB_STEP_SUMMARY"],
+              "a",
+              encoding="utf-8"
+          ) as summary:
+              summary.write("\n## Feed validation\n\n")
+
+              summary.write(
+                  "| Feed | Days available | Coverage | "
+                  "Previous domains | New domains | Status |\n"
+              )
+
+              summary.write(
+                  "|---|---:|---:|---:|---:|---|\n"
+              )
+
+              for result in results:
+                  summary.write(
+                      f"| {result['range']}-day "
+                      f"| {result['available']}/{result['range']} "
+                      f"| {result['coverage']:.1f}% "
+                      f"| {result['previous']:,} "
+                      f"| {result['count']:,} "
+                      f"| {result['status']} |\n"
+                  )
+
+              for result in results:
+                  if result["missing"] or result["errors"]:
+                      summary.write(
+                          f"\n### {result['range']}-day feed\n\n"
+                      )
+
+                      if result["missing"]:
+                          summary.write(
+                              "- Missing dates: "
+                              + ", ".join(result["missing"])
+                              + "\n"
+                          )
+
+                      for error in result["errors"]:
+                          summary.write(f"- {error}\n")
+
+              if failures:
+                  summary.write(
+                      "\n**Publication blocked. Existing public "
+                      "feeds have been preserved.**\n"
+                  )
+              else:
+                  summary.write(
+                      "\n**All feeds passed validation.**\n"
+                  )
+
+          # Block publication of every feed if any feed fails.
+          if failures:
+              print(
+                  "::error::Publication blocked. "
+                  "Existing feeds remain unchanged."
+              )
+              sys.exit(1)
+
+          PY
+
+      - name: Publish validated feeds
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          CANDIDATE_DIR="$RUNNER_TEMP/nrd-candidates"
 
           mkdir -p adguard
 
           for RANGE in 7 14 21 30 60; do
-            OUT_TXT="nrd-${RANGE}.txt"
-            TMP_RAW="combined_${RANGE}.raw"
-            TMP_DOMAINS="combined_${RANGE}.domains"
+            cp "$CANDIDATE_DIR/nrd-${RANGE}.txt" \
+              "nrd-${RANGE}.txt"
 
-            rm -f "$TMP_RAW" "$TMP_DOMAINS"
-
-            echo "Combining files for last $RANGE days..."
-
-            i=0
-            while [ "$i" -lt "$RANGE" ]; do
-              DATE=$(date -u -d "$TODAY - $i days" +%Y-%m-%d)
-              if [ -f "whois_data/$DATE.txt" ]; then
-                cat "whois_data/$DATE.txt" >> "$TMP_RAW"
-              fi
-              i=$((i+1))
-            done
-
-            # Normalise + dedupe:
-            # - trim whitespace
-            # - drop blank lines
-            # - drop comment lines
-            # - lower-case
-            # - sort unique (stable output)
-            cat "$TMP_RAW" \
-              | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' \
-              | sed '/^$/d' \
-              | sed '/^[#;]/d' \
-              | tr '[:upper:]' '[:lower:]' \
-              | sort -u > "$TMP_DOMAINS"
-
-            DOMAIN_COUNT=$(wc -l < "$TMP_DOMAINS" | tr -d ' ')
-
-            # 1) Original .txt output (headers + plain domains)
-            {
-              echo "# Title: NRD-${RANGE}days"
-              echo "# Description: Newly registered domains over the past $RANGE days"
-              echo "# @ GitHub : https://github.com/chrisjbawden/newly-registered-domains-tracker"
-              echo "# Maintainer: Chris Bawden (chrisjbawden)"
-              echo "# Updated: $UPDATED_DATE"
-              echo "# Domain Count: $DOMAIN_COUNT"
-              echo "#==============================================================="
-              echo ""
-              cat "$TMP_DOMAINS"
-            } > "$OUT_TXT"
-
-            # 2) AdGuard list (Adblock rules, apex + all subdomains)
-            # example.com -> ||example.com^
-            ADGUARD_OUT="adguard/nrd-${RANGE}.adguard"
-            {
-              echo "! Title: NRD-${RANGE}days (AdGuard)"
-              echo "! Description: Adblock rules to block newly registered domains and all subdomains over the past $RANGE days"
-              echo "! Updated: $UPDATED_DATE"
-              echo "! Domain Count: $DOMAIN_COUNT"
-              echo ""
-              awk '{ print "||" $0 "^" }' "$TMP_DOMAINS"
-            } > "$ADGUARD_OUT"
-
-            echo "Wrote: $OUT_TXT, $ADGUARD_OUT"
+            cp "$CANDIDATE_DIR/adguard/nrd-${RANGE}.adguard" \
+              "adguard/nrd-${RANGE}.adguard"
           done
 
-          # Clean up temp files so they are not committed
-          rm -f combined_*.raw combined_*.domains
+          git add -- nrd-*.txt adguard/*.adguard
 
-      - name: Commit and push updated files
-        run: |
-          set -euo pipefail
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-
-          git add nrd-*.txt adguard/*.adguard
-          git commit -m "Update WHOISDS NRD files [auto]" || echo "No changes to commit"
-          git push
+          if git diff --cached --quiet; then
+            echo "No feed changes to commit"
+          else
+            git commit -m "Update validated WHOISDS NRD feeds [auto]"
+            git push
+          fi
