@@ -58,6 +58,9 @@ jobs:
               datetime.timezone.utc
           ).date()
 
+          with open(os.environ["GITHUB_ENV"], "a") as env:
+              env.write(f"NRD_RUN_DATE={today.isoformat()}\n")
+
           data_dir = pathlib.Path("whois_data")
           data_dir.mkdir(exist_ok=True)
 
@@ -83,13 +86,14 @@ jobs:
           downloaded = 0
           retained = 0
           missing = []
+          diagnostics = []
 
           for offset in range(retention):
               date = today - datetime.timedelta(days=offset)
               date_str = date.isoformat()
               destination = data_dir / f"{date_str}.txt"
 
-              # Reuse previously validated daily data.
+              # Reuse previously validated daily files.
               if destination.exists():
                   try:
                       domains = normalise(
@@ -103,6 +107,7 @@ jobs:
                               f"Retained {date_str}: "
                               f"{len(domains):,} domains"
                           )
+
                           retained += 1
                           continue
 
@@ -121,11 +126,15 @@ jobs:
                   f"{encoded}/nrd"
               )
 
+              http_status = "Unknown"
+              content_type = "Unknown"
+              response_size = "Unknown"
+
               try:
                   with tempfile.TemporaryDirectory() as temp:
                       archive = pathlib.Path(temp) / zip_name
 
-                      subprocess.run(
+                      response = subprocess.run(
                           [
                               "curl",
                               "--fail",
@@ -138,18 +147,31 @@ jobs:
                               "--max-time", "120",
                               "--retry-max-time", "180",
                               "--output", str(archive),
+                              "--write-out",
+                              "%{http_code}\t%{content_type}\t%{size_download}",
                               url
                           ],
-                          check=True
+                          capture_output=True,
+                          text=True
                       )
+
+                      metadata = response.stdout.strip().split("\t")
+
+                      if len(metadata) == 3:
+                          http_status = metadata[0]
+                          content_type = metadata[1] or "Unknown"
+                          response_size = metadata[2]
+
+                      if response.returncode != 0:
+                          raise ValueError(
+                              f"Download failed: "
+                              f"{response.stderr.strip()}"
+                          )
 
                       if not zipfile.is_zipfile(archive):
                           raise ValueError("Invalid ZIP archive")
 
                       with zipfile.ZipFile(archive) as z:
-                          if z.testzip() is not None:
-                              raise ValueError("Corrupt ZIP archive")
-
                           members = [
                               member for member in z.infolist()
                               if not member.is_dir()
@@ -161,10 +183,16 @@ jobs:
                                   "Expected exactly one TXT file"
                               )
 
-                          if members[0].file_size > 100_000_000:
+                          if sum(
+                              member.file_size
+                              for member in z.infolist()
+                          ) > 100_000_000:
                               raise ValueError(
                                   "Unexpected archive size"
                               )
+
+                          if z.testzip() is not None:
+                              raise ValueError("Corrupt ZIP archive")
 
                           content = z.read(members[0]).decode(
                               "utf-8-sig"
@@ -180,7 +208,7 @@ jobs:
                               f"minimum is {minimum:,}"
                           )
 
-                      # Write atomically after validation.
+                      # Replace daily files only after validation.
                       temporary = destination.with_suffix(".tmp")
 
                       temporary.write_text(
@@ -198,17 +226,30 @@ jobs:
                       )
 
               except (
-                  subprocess.CalledProcessError,
+                  subprocess.SubprocessError,
                   zipfile.BadZipFile,
                   ValueError,
                   RuntimeError,
-                  OSError
+                  OSError,
+                  NotImplementedError
               ) as error:
+
                   missing.append(date_str)
 
+                  message = (
+                      f"{date_str}: {error} | "
+                      f"HTTP: {http_status} | "
+                      f"Content-Type: {content_type} | "
+                      f"Size: {response_size} bytes"
+                  )
+
+                  message = message.replace("\r", " ").replace("\n", " ")
+
+                  diagnostics.append(message)
+
                   print(
-                      f"::warning title=WHOISDS download failed::"
-                      f"{date_str}: {error}"
+                      f"::warning title=WHOISDS data unavailable::"
+                      f"{message}"
                   )
 
           # Remove daily files outside the retention window.
@@ -228,21 +269,23 @@ jobs:
                   path.unlink()
                   print(f"Removed expired file: {path.name}")
 
+          # Generate download summary.
           with open(
               os.environ["GITHUB_STEP_SUMMARY"],
               "a",
               encoding="utf-8"
           ) as summary:
+
               summary.write("## WHOISDS daily data\n\n")
               summary.write(f"- Newly downloaded: {downloaded}\n")
               summary.write(f"- Previously retained: {retained}\n")
               summary.write(f"- Unavailable dates: {len(missing)}\n\n")
 
-              if missing:
-                  summary.write("### Missing dates\n\n")
+              if diagnostics:
+                  summary.write("### Download warnings\n\n")
 
-                  for date in missing:
-                      summary.write(f"- {date}\n")
+                  for message in diagnostics:
+                      summary.write(f"- {message}\n")
 
           PY
 
@@ -251,7 +294,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          # Force inclusion if whois_data is in .gitignore.
+          # Force inclusion if whois_data is ignored.
           git add -A -f -- whois_data/
 
           if git diff --cached --quiet; then
@@ -261,18 +304,19 @@ jobs:
             git push
           fi
 
-      - name: Generate and validate candidate feeds
+      - name: Generate and independently validate feeds
+        id: validate
         shell: bash
         run: |
           set -euo pipefail
 
           python3 <<'PY'
           import datetime
+          import json
           import math
           import os
           import pathlib
           import re
-          import sys
 
           minimum_daily = int(
               os.environ["MIN_DAILY_DOMAINS"]
@@ -286,9 +330,9 @@ jobs:
               os.environ["MIN_PREVIOUS_COUNT_PERCENT"]
           )
 
-          today = datetime.datetime.now(
-              datetime.timezone.utc
-          ).date()
+          today = datetime.date.fromisoformat(
+              os.environ["NRD_RUN_DATE"]
+          )
 
           updated = today.strftime("%d %b %Y")
 
@@ -305,8 +349,10 @@ jobs:
           )
 
           ranges = [7, 14, 21, 30, 60]
-          failures = []
+
           results = []
+          passed = []
+          failed = []
 
           domain_pattern = re.compile(
               r"(?=.{1,253}$)"
@@ -347,15 +393,20 @@ jobs:
                       missing.append(date_str)
                       continue
 
-                  daily = {
-                      line.strip().lower().rstrip(".")
-                      for line in path.read_text(
-                          encoding="utf-8"
-                      ).splitlines()
-                      if domain_pattern.fullmatch(
+                  try:
+                      daily = {
                           line.strip().lower().rstrip(".")
-                      )
-                  }
+                          for line in path.read_text(
+                              encoding="utf-8"
+                          ).splitlines()
+                          if domain_pattern.fullmatch(
+                              line.strip().lower().rstrip(".")
+                          )
+                      }
+
+                  except (OSError, UnicodeError):
+                      missing.append(date_str)
+                      continue
 
                   if len(daily) < minimum_daily:
                       missing.append(date_str)
@@ -364,8 +415,8 @@ jobs:
                   available.append(date_str)
                   domains.update(daily)
 
-              # Round down to allow one missing day
-              # in the seven-day feed.
+              # Preserve the existing rounded-down
+              # coverage requirements.
               required = max(
                   1,
                   math.floor(days * minimum_coverage / 100)
@@ -382,6 +433,7 @@ jobs:
                   previous_count(pathlib.Path(adguard_name))
               )
 
+              # Check minimum date coverage.
               if len(available) < required:
                   errors.append(
                       f"Insufficient coverage: "
@@ -389,9 +441,11 @@ jobs:
                       f"requires {required}"
                   )
 
+              # Reject empty feeds.
               if count == 0:
                   errors.append("Generated feed is empty")
 
+              # Reject excessive reductions in domain count.
               if (
                   previous > 0
                   and count * 100 < previous * minimum_previous
@@ -410,6 +464,7 @@ jobs:
               results.append({
                   "range": days,
                   "available": len(available),
+                  "required": required,
                   "coverage": coverage,
                   "previous": previous,
                   "count": count,
@@ -418,15 +473,19 @@ jobs:
                   "errors": errors
               })
 
+              # Reject only this feed.
               if errors:
-                  for error in errors:
-                      message = f"NRD-{days}: {error}"
-                      failures.append(message)
+                  failed.append(days)
 
+                  for error in errors:
                       print(
-                          f"::error title=Feed validation failed::"
-                          f"{message}"
+                          f"::warning title=Feed validation failed::"
+                          f"NRD-{days}: {error}"
                       )
+
+                  print(
+                      f"NRD-{days}: Existing feed preserved"
+                  )
 
                   continue
 
@@ -457,6 +516,7 @@ jobs:
                   ""
               ]
 
+              # Generate plain-text candidate.
               (candidate_dir / txt_name).write_text(
                   "\n".join(txt_header)
                   + "\n"
@@ -465,6 +525,7 @@ jobs:
                   encoding="utf-8"
               )
 
+              # Generate AdGuard candidate.
               (candidate_dir / adguard_name).write_text(
                   "\n".join(adguard_header)
                   + "\n"
@@ -475,27 +536,70 @@ jobs:
                   encoding="utf-8"
               )
 
-          # Report coverage and validation results.
+              passed.append(days)
+
+              print(
+                  f"NRD-{days}: Validation passed | "
+                  f"{count:,} domains | "
+                  f"{len(available)}/{days} days"
+              )
+
+          # Save validation results.
+          (candidate_dir / "validation.json").write_text(
+              json.dumps({
+                  "passed": passed,
+                  "failed": failed,
+                  "results": results
+              }, indent=2),
+              encoding="utf-8"
+          )
+
+          # Export results to subsequent workflow steps.
+          with open(
+              os.environ["GITHUB_OUTPUT"],
+              "a",
+              encoding="utf-8"
+          ) as output:
+
+              output.write(
+                  "passed_ranges="
+                  + " ".join(map(str, passed))
+                  + "\n"
+              )
+
+              output.write(
+                  "failed_ranges="
+                  + " ".join(map(str, failed))
+                  + "\n"
+              )
+
+              output.write(
+                  f"failed_count={len(failed)}\n"
+              )
+
+          # Generate validation summary.
           with open(
               os.environ["GITHUB_STEP_SUMMARY"],
               "a",
               encoding="utf-8"
           ) as summary:
+
               summary.write("\n## Feed validation\n\n")
 
               summary.write(
-                  "| Feed | Days available | Coverage | "
+                  "| Feed | Available | Required | Coverage | "
                   "Previous domains | New domains | Status |\n"
               )
 
               summary.write(
-                  "|---|---:|---:|---:|---:|---|\n"
+                  "|---|---:|---:|---:|---:|---:|---|\n"
               )
 
               for result in results:
                   summary.write(
                       f"| {result['range']}-day "
                       f"| {result['available']}/{result['range']} "
+                      f"| {result['required']} "
                       f"| {result['coverage']:.1f}% "
                       f"| {result['previous']:,} "
                       f"| {result['count']:,} "
@@ -518,28 +622,27 @@ jobs:
                       for error in result["errors"]:
                           summary.write(f"- {error}\n")
 
-              if failures:
+              summary.write("\n## Publication plan\n\n")
+
+              for days in passed:
                   summary.write(
-                      "\n**Publication blocked. Existing public "
-                      "feeds have been preserved.**\n"
-                  )
-              else:
-                  summary.write(
-                      "\n**All feeds passed validation.**\n"
+                      f"- NRD-{days}: Approved for publication\n"
                   )
 
-          # Block publication of every feed if any feed fails.
-          if failures:
-              print(
-                  "::error::Publication blocked. "
-                  "Existing feeds remain unchanged."
-              )
-              sys.exit(1)
+              for days in failed:
+                  summary.write(
+                      f"- NRD-{days}: Preserve existing feed\n"
+                  )
+
+          # Do not fail here. Healthy feeds must be published first.
 
           PY
 
-      - name: Publish validated feeds
+      - name: Publish independently validated feeds
+        if: steps.validate.outputs.passed_ranges != ''
         shell: bash
+        env:
+          PASSED_RANGES: ${{ steps.validate.outputs.passed_ranges }}
         run: |
           set -euo pipefail
 
@@ -547,19 +650,80 @@ jobs:
 
           mkdir -p adguard
 
-          for RANGE in 7 14 21 30 60; do
+          for RANGE in $PASSED_RANGES; do
+
+            echo "Publishing validated ${RANGE}-day feed"
+
             cp "$CANDIDATE_DIR/nrd-${RANGE}.txt" \
               "nrd-${RANGE}.txt"
 
             cp "$CANDIDATE_DIR/adguard/nrd-${RANGE}.adguard" \
               "adguard/nrd-${RANGE}.adguard"
-          done
 
-          git add -- nrd-*.txt adguard/*.adguard
+            git add -- \
+              "nrd-${RANGE}.txt" \
+              "adguard/nrd-${RANGE}.adguard"
+
+          done
 
           if git diff --cached --quiet; then
             echo "No feed changes to commit"
           else
-            git commit -m "Update validated WHOISDS NRD feeds [auto]"
+            git commit -m "Update independently validated WHOISDS NRD feeds [auto]"
             git push
           fi
+
+          {
+            echo ""
+            echo "## Published feeds"
+            echo ""
+
+            for RANGE in $PASSED_RANGES; do
+              echo "- NRD-${RANGE}: Published successfully"
+            done
+
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Report rejected feeds
+        if: steps.validate.outputs.failed_count != '0'
+        shell: bash
+        env:
+          FAILED_RANGES: ${{ steps.validate.outputs.failed_ranges }}
+        run: |
+          set -euo pipefail
+
+          {
+            echo ""
+            echo "## Preserved feeds"
+            echo ""
+
+            for RANGE in $FAILED_RANGES; do
+              echo "- NRD-${RANGE}: Validation failed; previous feed preserved"
+            done
+
+            echo ""
+            echo "Healthy feeds have been processed."
+            echo "Rejected feeds have not been overwritten."
+
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          for RANGE in $FAILED_RANGES; do
+            echo "::error title=Feed publication blocked::NRD-${RANGE} failed validation. Previous feed preserved."
+          done
+
+          # Fail only after healthy feeds have been published.
+          exit 1
+
+      - name: Report successful completion
+        if: steps.validate.outputs.failed_count == '0'
+        shell: bash
+        run: |
+          echo "All NRD feeds passed validation."
+
+          {
+            echo ""
+            echo "## Final result"
+            echo ""
+            echo "All five NRD feeds passed validation and publication."
+
+          } >> "$GITHUB_STEP_SUMMARY"
